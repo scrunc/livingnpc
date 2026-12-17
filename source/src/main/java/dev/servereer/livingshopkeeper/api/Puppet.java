@@ -52,7 +52,7 @@ import java.util.function.Consumer;
  * an unlisted tab profile carrying the skin, then a player entity, a scoreboard team for the name tag.
  *
  * <p>The owner calls {@link #sync} every tick with the body's position; the puppet keeps its own viewer set
- * (players in the same world within {@link #RANGE} blocks), spawns itself for newcomers and despawns for
+ * (players in the same world within {@link #RANGE} blocks, or what the owner set with {@link #range}), spawns itself for newcomers and despawns for
  * players who left. Left-clicks on the puppet reach {@link #onAttack} on the main thread. Main thread only.
  */
 public final class Puppet {
@@ -76,8 +76,9 @@ public final class Puppet {
     // away from the body it follows — "hits from far away, walks through walls")
     private double cx, cy, cz;
     private float yaw, pitch;
+    private double range = RANGE;
     private boolean onGround = true;
-    private boolean glowing, sprinting;
+    private boolean glowing, sprinting, crawling, nameVisible = true;
     private final ItemStack[] gear = new ItemStack[SLOTS.length];
     private final Set<UUID> viewers = new HashSet<>();
     private Consumer<Player> onAttack;
@@ -100,6 +101,25 @@ public final class Puppet {
     public boolean removed() { return removed; }
 
     /** Called (main thread) when a player left-clicks the puppet. */
+    /** How far away (blocks, flat) players see this puppet; {@code <= 0} = the default 80. Clamped to 16..512.
+     *  Big maps (gun games, battlegrounds) raise it to match the server's tracking range for their players. */
+    public void range(double blocks) { range = blocks <= 0 ? RANGE : Math.max(16, Math.min(512, blocks)); }
+    public double range() { return range; }
+
+    private boolean hidden;
+
+    /** Gone for every viewer until shown again (a bot riding inside a vehicle, a plane). The puppet keeps its state. */
+    public void hidden(boolean on) {
+        if (hidden == on) return;
+        hidden = on;
+        if (on) {
+            for (Player v : viewerPlayers()) despawn(v);
+            viewers.clear();
+        }
+    }
+
+    public boolean hidden() { return hidden; }
+
     public void onAttack(Consumer<Player> handler) { this.onAttack = handler; }
 
     /** Called (main thread) when a player RIGHT-clicks the puppet (shopkeepers, menus). */
@@ -178,7 +198,16 @@ public final class Puppet {
         this.prefix = prefix == null || prefix.isEmpty() ? Component.empty() : LegacyComponentSerializer.legacyAmpersand().deserialize(prefix);
         this.color = color == null ? NamedTextColor.WHITE : color;
         ScoreBoardTeamInfo team = new ScoreBoardTeamInfo(Component.empty(), this.prefix, Component.empty(),
-                NameTagVisibility.ALWAYS, CollisionRule.NEVER, this.color, OptionData.NONE);
+                nameVisible ? NameTagVisibility.ALWAYS : NameTagVisibility.NEVER, CollisionRule.NEVER, this.color, OptionData.NONE);
+        for (Player v : viewerPlayers()) send(v, new WrapperPlayServerTeams(teamName(), TeamMode.UPDATE, team));
+    }
+
+    /** Show or hide the name tag above the puppet (e.g. shooters that hide every name). */
+    public void nameVisible(boolean on) {
+        if (nameVisible == on) return;
+        nameVisible = on;
+        ScoreBoardTeamInfo team = new ScoreBoardTeamInfo(Component.empty(), prefix, Component.empty(),
+                nameVisible ? NameTagVisibility.ALWAYS : NameTagVisibility.NEVER, CollisionRule.NEVER, color, OptionData.NONE);
         for (Player v : viewerPlayers()) send(v, new WrapperPlayServerTeams(teamName(), TeamMode.UPDATE, team));
     }
 
@@ -193,6 +222,15 @@ public final class Puppet {
         sprinting = on;
         for (Player v : viewerPlayers()) sendFlags(v);
     }
+
+    /** Lie flat and crawl (pose SWIMMING), e.g. a knocked-down player in a battle royale. */
+    public void crawling(boolean on) {
+        if (crawling == on) return;
+        crawling = on;
+        for (Player v : viewerPlayers()) sendPose(v);
+    }
+
+    public boolean crawling() { return crawling; }
 
     /** Gone for everyone; the puppet can't be used again. */
     public void remove() {
@@ -210,9 +248,9 @@ public final class Puppet {
 
     private void refreshViewers() {
         if (world == null) return;
-        double r2 = RANGE * RANGE;
+        double r2 = range * range;
         Set<UUID> want = new HashSet<>();
-        for (Player p : world.getPlayers()) {
+        if (!hidden) for (Player p : world.getPlayers()) {
             Location l = p.getLocation();
             double dx = l.getX() - x, dz = l.getZ() - z;
             if (dx * dx + dz * dz <= r2) want.add(p.getUniqueId());
@@ -246,7 +284,7 @@ public final class Puppet {
         send(v, new WrapperPlayServerPlayerInfoUpdate(EnumSet.of(WrapperPlayServerPlayerInfoUpdate.Action.ADD_PLAYER,
                 WrapperPlayServerPlayerInfoUpdate.Action.UPDATE_LISTED), List.of(info)));
         ScoreBoardTeamInfo team = new ScoreBoardTeamInfo(Component.empty(), prefix, Component.empty(),
-                NameTagVisibility.ALWAYS, CollisionRule.NEVER, color, OptionData.NONE);
+                nameVisible ? NameTagVisibility.ALWAYS : NameTagVisibility.NEVER, CollisionRule.NEVER, color, OptionData.NONE);
         send(v, new WrapperPlayServerTeams(teamName(), TeamMode.CREATE, team, profileName));
         var pos = new com.github.retrooper.packetevents.protocol.world.Location(cx, cy, cz, yaw, pitch);
         send(v, new WrapperPlayServerSpawnEntity(entityId, uuid, EntityTypes.PLAYER, pos, yaw, 0, null));
@@ -254,6 +292,7 @@ public final class Puppet {
                 new EntityData<>(META_SKIN_PARTS, EntityDataTypes.BYTE, ALL_SKIN_LAYERS))));
         send(v, new WrapperPlayServerEntityHeadLook(entityId, yaw));
         if (glowing || sprinting) sendFlags(v);
+        if (crawling) sendPose(v);
         sendEquipment(v);
     }
 
@@ -261,6 +300,13 @@ public final class Puppet {
         send(v, new WrapperPlayServerDestroyEntities(entityId));
         send(v, new WrapperPlayServerTeams(teamName(), TeamMode.REMOVE, Optional.empty()));
         send(v, new WrapperPlayServerPlayerInfoRemove(uuid));
+    }
+
+    /** Entity pose (index 6): SWIMMING lies the player model flat (crawling), STANDING puts it back. */
+    private void sendPose(Player v) {
+        var pose = crawling ? com.github.retrooper.packetevents.protocol.entity.pose.EntityPose.SWIMMING
+                : com.github.retrooper.packetevents.protocol.entity.pose.EntityPose.STANDING;
+        send(v, new WrapperPlayServerEntityMetadata(entityId, List.of(new EntityData<>(6, EntityDataTypes.ENTITY_POSE, pose))));
     }
 
     /** Shared Entity flags (index 0): 0x08 sprinting, 0x40 glowing — the same index the shop NPCs use. */
